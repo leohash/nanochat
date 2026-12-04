@@ -54,6 +54,21 @@ Estimates assume ~30% MFU on the 3090s, which are the bottleneck: DDP makes ever
 
 ## Known caveats
 
-- The 4090 runs the desktop: expect kwin stutter during training, and ~1-2GB of VRAM unavailable.
+### NVML is broken until the next reboot (blocker for multi-GPU)
+
+The running kernel is `7.3.6-arch1-1` with the `nvidia` module loaded from **620.73.04**, but userland was upgraded to **620.85.02** on 04-dec (dkms only built it for `7.3.6-arch1-2`). Consequences:
+
+- `nvidia-smi` fails: `Failed to initialize NVML: Driver/library version mismatch`.
+- Single-GPU CUDA still works (`torch` + cuBLAS + `torch.compile` are fine).
+- **NCCL hard-fails**: `nvmlInit_v2() failed: Driver/library version mismatch` in `init_process_group`, so every `torchrun` with `nproc_per_node > 1` dies at startup.
+
+Reboot into `7.3.6-arch1-2` and the 620.85.02 module matches userland.
+
+Validated so far (no reboot needed): the whole pipeline on **one** GPU — `depth 4`, chunked loss, bf16, `torch.compile`, dataloader, bpb eval — loss 10.37 -> 10.71 over 20 steps, bpb 3.37 -> 3.18, peak 745MiB.
+
+### Other
+
+- The 4090 (device 0) runs the desktop: expect kwin stutter during training and ~1-2GB of VRAM unavailable.
 - If a step ever hangs in NCCL warmup, check that `NCCL_P2P_DISABLE` is actually set for **all** ranks (it is, via the script).
 - Power cap: stop `gpu-power-cap.timer` only if we deliberately want a benchmark number, then restore it.
+- The venv is CPython **3.10.22** (uv-provisioned): torch 2.9.1/cu128 has no cp314 wheels and the system python is 3.14.

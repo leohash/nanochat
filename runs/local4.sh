@@ -41,7 +41,9 @@ mkdir -p "$NANOCHAT_BASE_DIR"
 # Python venv setup with uv
 if [ "${SKIP_SETUP:-0}" != "1" ]; then
     command -v uv &> /dev/null || curl -LsSf https://astral.sh/uv/install.sh | sh
-    [ -d ".venv" ] || uv venv --python 3.12 .venv
+    # let uv pick the interpreter from requires-python (>=3.10): the system 3.14 has
+    # no torch 2.9.1 / cu128 wheels, uv provisions a managed CPython instead
+    [ -d ".venv" ] || uv venv
     uv sync --extra gpu
     source .venv/bin/activate
 else
