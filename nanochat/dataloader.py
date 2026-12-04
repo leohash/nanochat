@@ -16,11 +16,12 @@ Fallback to the original if you have very limited data AND long documents:
 https://github.com/karpathy/nanochat/blob/3c3a3d7/nanochat/dataloader.py#L78-L117
 """
 
-import torch
 import pyarrow.parquet as pq
+import torch
 
 from nanochat.common import get_dist_info
 from nanochat.dataset import list_parquet_files
+
 
 def _document_batches(split, resume_state_dict, tokenizer_batch_size):
     """
@@ -74,7 +75,7 @@ def _document_batches(split, resume_state_dict, tokenizer_batch_size):
 def tokenizing_distributed_data_loader_with_state_bos_bestfit(
     tokenizer, B, T, split,
     tokenizer_threads=4, tokenizer_batch_size=128,
-    device="cuda", resume_state_dict=None,
+    device: str | torch.device = "cuda", resume_state_dict=None,
     buffer_size=1000
 ):
     """

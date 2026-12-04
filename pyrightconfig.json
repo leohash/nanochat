@@ -1,0 +1,9 @@
+{
+  "venvPath": ".",
+  "venv": ".venv",
+  "include": ["nanochat", "scripts", "tests"],
+  "exclude": ["**/.venv", "**/__pycache__"],
+  "reportFunctionMemberAccess": "none",
+  "reportPossiblyUnboundVariable": "none",
+  "reportPrivateImportUsage": "none"
+}

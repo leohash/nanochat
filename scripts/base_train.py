@@ -88,9 +88,12 @@ master_process = ddp_rank == 0 # this process will do logging, checkpointing etc
 synchronize = torch.cuda.synchronize if device_type == "cuda" else lambda: None
 get_max_memory = torch.cuda.max_memory_allocated if device_type == "cuda" else lambda: 0
 if device_type == "cuda":
-    gpu_device_name = torch.cuda.get_device_name(0)
-    gpu_peak_flops = get_peak_flops(gpu_device_name)
-    print0(f"GPU: {gpu_device_name} | Peak FLOPS (BF16): {gpu_peak_flops:.2e}")
+    # Mixed-GPU rig (e.g. 3090s + a 4090): MFU must be measured against the sum of the
+    # peaks of the devices actually in use, not one card's peak x world size.
+    gpu_names = [torch.cuda.get_device_name(i) for i in range(torch.cuda.device_count())]
+    gpu_peak_flops = sum(get_peak_flops(n) for n in gpu_names) / max(len(gpu_names), 1)
+    print0(f"GPU: {', '.join(f'{n} ({get_peak_flops(n)/1e12:.0f} TFLOPS)' for n in sorted(set(gpu_names)))} | "
+           f"aggregate peak FLOPS (BF16): {gpu_peak_flops * ddp_world_size:.2e}")
 else:
     gpu_peak_flops = float('inf')  # MFU not meaningful for CPU/MPS
 print0(f"COMPUTE_DTYPE: {COMPUTE_DTYPE} ({COMPUTE_DTYPE_REASON})")
@@ -168,6 +171,10 @@ if resuming:
 if args.fp8:
     if device_type != "cuda":
         print0("Warning: FP8 training requires CUDA, ignoring --fp8 flag")
+    elif torch.cuda.get_device_capability() < (8, 9):
+        # fp8 tensor cores arrive with Ada (sm89); Ampere consumer cards (sm86, e.g. 3090) have none
+        cap = torch.cuda.get_device_capability()
+        print0(f"Warning: FP8 requires SM 8.9+ (Ada/Hopper), this GPU is SM {cap[0]}{cap[1]}, ignoring --fp8 flag")
     else:
         # our custom fp8 is simpler than torchao, written for exact API compatibility
         from nanochat.fp8 import Float8LinearConfig, convert_to_float8_training
