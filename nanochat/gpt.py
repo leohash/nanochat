@@ -12,18 +12,20 @@ Notable features:
 - Flash Attention 3 integration
 """
 
-from functools import partial
+import os
 from dataclasses import dataclass
+from functools import partial
 
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from nanochat.common import get_dist_info, print0, COMPUTE_DTYPE
-from nanochat.optim import MuonAdamW, DistMuonAdamW
+from nanochat.common import COMPUTE_DTYPE, get_dist_info, print0
 
 # Our custom Flash Attention module that automatically uses FA3 on Hopper+ and SDPA fallback elsewhere
 from nanochat.flash_attention import flash_attn
+from nanochat.optim import DistMuonAdamW, MuonAdamW
+
 
 @dataclass
 class GPTConfig:
@@ -173,6 +175,12 @@ class GPT(nn.Module):
             "h": nn.ModuleList([Block(config, layer_idx) for layer_idx in range(config.n_layer)]),
         })
         self.lm_head = Linear(config.n_embd, padded_vocab_size, bias=False)
+        # Rows per chunk for the chunked lm_head + cross entropy used during training.
+        # The full fp32 (B*T, vocab) logits tensor is the largest single allocation of a
+        # training step and the first thing to OOM on 24GB cards; chunking holds peak VRAM
+        # at ~128MB no matter the batch size. 0 = auto. Env override: NANOCHAT_LOSS_CHUNK
+        loss_chunk = int(os.environ.get("NANOCHAT_LOSS_CHUNK", "0"))
+        self.loss_chunk = loss_chunk if loss_chunk > 0 else max(256, (2**25) // config.vocab_size)
         # Per-layer learnable scalars (inspired by modded-nanogpt)
         # resid_lambdas: scales the residual stream at each layer (init 1.0 = neutral)
         # x0_lambdas: blends initial embedding back in at each layer (init 0.0 = disabled)
@@ -413,6 +421,40 @@ class GPT(nn.Module):
             group["initial_lr"] = group["lr"]
         return optimizer
 
+    def _lm_head_loss(self, x, targets, softcap, loss_reduction):
+        """lm_head + softcap + cross entropy, evaluated over row chunks.
+
+        Mathematically identical to building the full logits tensor and calling
+        F.cross_entropy on it (mean is sum over non-ignored rows / count), but the
+        fp32 logits never exist for more than `self.loss_chunk` rows at a time.
+        """
+        BT, d = x.size(0) * x.size(1), x.size(-1)
+        vocab = self.config.vocab_size
+        chunk = self.loss_chunk
+        x_flat = x.reshape(BT, d)
+        t_flat = targets.reshape(BT)
+        pad = (-BT) % chunk # keep the loop trip count static for torch.compile
+        if pad:
+            x_flat = torch.cat([x_flat, x_flat.new_zeros((pad, d))], dim=0)
+            t_flat = torch.cat([t_flat, t_flat.new_full((pad,), -1)], dim=0)
+        n_chunks = x_flat.size(0) // chunk
+        x_chunks = x_flat.view(n_chunks, chunk, d)
+        t_chunks = t_flat.view(n_chunks, chunk)
+        # one bf16 cast of the unembedding weight, shared by all chunks
+        W = self.lm_head.weight.to(x.dtype)
+        total = torch.zeros((), device=x.device, dtype=torch.float32)
+        count = torch.zeros((), device=x.device, dtype=torch.float32)
+        for i in range(n_chunks):
+            logits = F.linear(x_chunks[i], W)[..., :vocab].float() # (chunk, vocab)
+            logits = softcap * torch.tanh(logits / softcap)
+            t = t_chunks[i]
+            total = total + F.cross_entropy(logits, t, ignore_index=-1, reduction='sum')
+            if loss_reduction == 'mean':
+                count = count + (t >= 0).sum().to(torch.float32)
+        if loss_reduction == 'sum':
+            return total
+        return total / count.clamp_min(1.0)
+
     def forward(self, idx, targets=None, kv_cache=None, loss_reduction='mean'):
         B, T = idx.size()
 
@@ -466,14 +508,17 @@ class GPT(nn.Module):
 
         # Forward the lm_head (compute logits)
         softcap = 15 # smoothly cap the logits to the range [-softcap, softcap]
+        if targets is not None and loss_reduction in ('mean', 'sum'):
+            # scalar loss (training): chunk it, never materialize the full logits tensor
+            return self._lm_head_loss(x, targets, softcap, loss_reduction)
+
         logits = self.lm_head(x) # (B, T, padded_vocab_size) <- very big tensor, large amount of memory
         logits = logits[..., :self.config.vocab_size] # slice to remove padding
         logits = logits.float() # switch to fp32 for logit softcap and loss computation
         logits = softcap * torch.tanh(logits / softcap) # squash the logits
 
         if targets is not None:
-            # training: given the targets, compute and return the loss
-            # TODO experiment with chunked cross-entropy?
+            # per-token loss (bpb eval, RL): needs the full tensor by construction
             loss = F.cross_entropy(logits.view(-1, logits.size(-1)), targets.view(-1), ignore_index=-1, reduction=loss_reduction)
             return loss
         else:
